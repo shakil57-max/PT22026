@@ -1,3 +1,4 @@
+
 import csv
 import gc
 import json
@@ -28,6 +29,7 @@ MODELS = {
 CHUNK_SIZES = (40, 60, 120)
 OVERLAP = 10
 TOP_KS = (1, 3, 5)
+
 MAX_ANSWER_TOKENS = 15
 MAX_SEQUENCE_LENGTH = 384
 RETRIEVAL_WEIGHT = 5.0
@@ -177,11 +179,7 @@ class ControlledQA:
 
         band = torch.triu(
             torch.tril(
-                torch.ones(
-                    size,
-                    size,
-                    device=self.device,
-                ),
+                torch.ones(size, size, device=self.device),
                 diagonal=self.max_answer_tokens - 1,
             )
         ).bool()
@@ -197,24 +195,23 @@ class ControlledQA:
             start_logits[:, None] + end_logits[None, :]
         ).masked_fill(~band, -1e18)
 
-        best_index = int(logit_spans.argmax().item())
+        logit_index = int(logit_spans.argmax().item())
+        prob_index = int(prob_spans.argmax().item())
 
-        start_token = best_index // size
-        end_token = best_index % size
+        def extract_answer(index):
+            start_token = index // size
+            end_token = index % size
 
-        start_char = int(offsets[start_token][0])
-        end_char = int(offsets[end_token][1])
+            start_char = int(offsets[start_token][0])
+            end_char = int(offsets[end_token][1])
 
-        answer = context[start_char:end_char].strip()
+            return context[start_char:end_char].strip()
 
         return {
-            "answer": answer,
-            "prob": float(
-                prob_spans[start_token, end_token].item()
-            ),
-            "logit": float(
-                logit_spans[start_token, end_token].item()
-            ),
+            "answer": extract_answer(logit_index),
+            "prob_answer": extract_answer(prob_index),
+            "prob": float(prob_spans.max().item()),
+            "logit": float(logit_spans.max().item()),
         }
 
     def candidates(self, question, chunks):
@@ -238,21 +235,32 @@ class ControlledQA:
 def select_candidate(candidates, strategy):
 
     if not candidates:
-        return {"answer": ""}
+        return {
+            "answer": "",
+            "prob_answer": "",
+        }
 
     if strategy == "retrieval_first":
         return candidates[0]
 
     if strategy == "qa_prob":
-        return max(candidates, key=lambda item: item["prob"])
+        return max(
+            candidates,
+            key=lambda item: item["prob"],
+        )
 
     if strategy == "qa_logit":
-        return max(candidates, key=lambda item: item["logit"])
+        return max(
+            candidates,
+            key=lambda item: item["logit"],
+        )
 
     if strategy == "retrieval_x_prob":
         return max(
             candidates,
-            key=lambda item: item["retrieval"] * item["prob"],
+            key=lambda item: (
+                item["retrieval"] * item["prob"]
+            ),
         )
 
     if strategy == "logit_plus_retrieval":
@@ -331,6 +339,7 @@ def main():
             config_results = []
 
             for item in questions:
+
                 question = item["question"]
 
                 retrieved = retriever.search(
@@ -384,6 +393,7 @@ def main():
             output_file,
             fieldnames=fieldnames,
         )
+
         writer.writeheader()
         output_file.flush()
 
@@ -432,7 +442,10 @@ def main():
                                 strategy,
                             )
 
-                            prediction = selected["answer"]
+                            if strategy == "qa_prob":
+                                prediction = selected["prob_answer"]
+                            else:
+                                prediction = selected["answer"]
 
                             metric_values[strategy][
                                 "permissive"
